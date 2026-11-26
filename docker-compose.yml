@@ -1,0 +1,40 @@
+# Written, NOT executed on the build VM (Docker is not installed there).
+# Run `docker compose up --build` on a machine with Docker to verify.
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DATABASE_URL: postgres://shortforge:shortforge@db:5432/shortforge
+      PYTHON_SERVICE_URL: http://ai-service:8000
+      # GEMINI_API_KEY: ""  # set to enable live Gemini refinement
+    depends_on:
+      - db
+      - ai-service
+    volumes:
+      - ./evidence:/app/evidence
+
+  ai-service:
+    build:
+      context: ./python-service
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: shortforge
+      POSTGRES_PASSWORD: shortforge
+      POSTGRES_DB: shortforge
+    ports:
+      - "5432:5432"
+    volumes:
+      - shortforge-db:/var/lib/postgresql/data
+
+volumes:
+  shortforge-db:

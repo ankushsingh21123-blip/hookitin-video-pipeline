@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShortForge — AI short-form video pipeline (demo)</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.5rem; } h2 { font-size: 1.15rem; margin-top: 2rem; }
+  input, select, textarea { display: block; width: 100%; margin: 0.25rem 0 0.75rem; padding: 0.5rem; box-sizing: border-box; }
+  button { padding: 0.5rem 0.9rem; margin: 0.2rem 0.3rem 0.2rem 0; cursor: pointer; }
+  .card { border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin: 0.75rem 0; }
+  pre { background: #f4f4f4; padding: 0.75rem; overflow: auto; white-space: pre-wrap; }
+  .beat { border-left: 3px solid #0f766e; padding-left: 0.75rem; margin-bottom: 1rem; }
+  small { color: #555; }
+</style>
+</head>
+<body>
+<h1>ShortForge — AI short-form video pipeline</h1>
+<p><small>Demo UI. All content here is fictional. The pipeline assembles real video from stills with FFmpeg (stills + motion + burned captions + local TTS plan) — it does not claim a free AI video generator, because none exists on no-GPU hardware.</small></p>
+
+<h2>Create a brief</h2>
+<form id="brief-form">
+  <label>Title <input name="title" value="Why sunsets turn the sky orange" required></label>
+  <label>Topic <input name="topic" value="why sunsets turn the sky orange" required></label>
+  <label>Platform
+    <select name="platform">
+      <option value="youtube-shorts">YouTube Shorts (max 60s)</option>
+      <option value="instagram-reels">Instagram Reels (max 90s)</option>
+      <option value="tiktok">TikTok (max 60s)</option>
+    </select>
+  </label>
+  <label>Language
+    <select name="language"><option value="en">English</option><option value="hi">Hindi</option></select>
+  </label>
+  <label>Duration (seconds) <input name="durationSec" type="number" value="30" min="5" max="90" required></label>
+  <label>Hook (first 2 seconds) <input name="hook" value="The sky isn't changing colour — the light is. Here's why in 30 seconds." required></label>
+  <div id="beats"></div>
+  <button type="submit">Create brief</button>
+  <button type="button" id="refresh">Refresh list</button>
+</form>
+
+<h2>Briefs</h2>
+<div id="briefs"></div>
+
+<h2>Result</h2>
+<pre id="out">Nothing run yet.</pre>
+
+<script>
+const beatsEl = document.getElementById('beats');
+const BEAT_DEFAULTS = [
+  { text: 'When the sun sits low, its light travels through much more air than at noon.', durationSec: 10, visual: 'Asha standing on a rooftop at golden hour, city skyline behind her', motion: 'zoom-in', caption: 'Low sun = longer trip through air' },
+  { text: 'Air scatters blue light away first, so only the warm oranges and reds reach your eyes.', durationSec: 10, visual: 'Close-up of Asha holding a glass prism catching the sunset light', motion: 'pan-left', caption: 'Blue scatters away, warm colours stay' },
+  { text: 'That is why the same sun looks white at noon and orange at dusk. Follow for one science story a day.', durationSec: 10, visual: 'Wide shot of the orange sky over the skyline as Asha waves goodbye', motion: 'zoom-out', caption: 'White at noon, orange at dusk' },
+];
+BEAT_DEFAULTS.forEach((b, i) => {
+  const div = document.createElement('div');
+  div.className = 'beat';
+  div.innerHTML = `<strong>Beat ${i + 1}</strong>
+    <label>Text <textarea name="beat-text-${i}" rows="2">${b.text}</textarea></label>
+    <label>Duration (s) <input name="beat-dur-${i}" type="number" value="${b.durationSec}" min="1" max="30"></label>
+    <label>Visual <input name="beat-visual-${i}" value="${b.visual}"></label>
+    <label>Motion <select name="beat-motion-${i}">
+      <option ${b.motion === 'zoom-in' ? 'selected' : ''}>zoom-in</option>
+      <option ${b.motion === 'zoom-out' ? 'selected' : ''}>zoom-out</option>
+      <option ${b.motion === 'pan-left' ? 'selected' : ''}>pan-left</option>
+      <option ${b.motion === 'pan-right' ? 'selected' : ''}>pan-right</option>
+      <option ${b.motion === 'static' ? 'selected' : ''}>static</option>
+    </select></label>
+    <label>Caption <input name="beat-caption-${i}" value="${b.caption}"></label>`;
+  beatsEl.appendChild(div);
+});
+
+const out = document.getElementById('out');
+function show(obj) { out.textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2); }
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || JSON.stringify(data.errors || data));
+  return data;
+}
+
+async function listBriefs() {
+  const briefs = await api('/api/briefs');
+  const wrap = document.getElementById('briefs');
+  wrap.innerHTML = '';
+  briefs.forEach((b) => {
+    const div = document.createElement('div');
+    div.className = 'card';
+    div.innerHTML = `<strong>${b.title}</strong> <small>${b.platform} · ${b.durationSec}s · ${b.status} · ${b.id.slice(0, 8)}</small><br>
+      <small>Hook: ${b.hook}</small><br>
+      <button data-act="prompts">Build prompts</button>
+      <button data-act="consistency">Consistency check</button>
+      <button data-act="assembly">Assembly plan</button>
+      <button data-act="tts">TTS plan</button>
+      <button data-act="render">Render clip</button>
+      <button data-act="to-review">Send to review</button>
+      <button data-act="approve">Approve</button>
+      <button data-act="request-changes">Request changes</button>
+      <button data-act="publish">Publish</button>`;
+    div.querySelectorAll('button').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const act = btn.dataset.act;
+          if (act === 'prompts') {
+            const results = [];
+            for (let i = 0; i < b.beats.length; i++) {
+              results.push(await api(`/api/briefs/${b.id}/prompts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'image', beatIndex: i }) }));
+            }
+            show(results);
+          } else if (act === 'consistency') show(await api(`/api/briefs/${b.id}/consistency`));
+          else if (act === 'assembly') show(await api(`/api/briefs/${b.id}/assembly`, { method: 'POST' }));
+          else if (act === 'tts') show(await api(`/api/briefs/${b.id}/tts`, { method: 'POST' }));
+          else if (act === 'render') { show('Rendering… (FFmpeg, may take ~10s)'); show(await api(`/api/briefs/${b.id}/render`, { method: 'POST' })); }
+          else if (act === 'to-review') show(await api(`/api/queue/${b.id}/transition`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: 'in-review', by: 'demo-creator' }) }));
+          else if (act === 'approve') show(await api(`/api/queue/${b.id}/transition`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: 'approved', by: 'demo-reviewer' }) }));
+          else if (act === 'request-changes') {
+            const note = prompt('What needs to change?');
+            if (!note) return;
+            show(await api(`/api/queue/${b.id}/transition`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: 'changes-requested', by: 'demo-reviewer', note, changes: [note] }) }));
+          } else if (act === 'publish') show(await api(`/api/queue/${b.id}/transition`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: 'published', by: 'demo-reviewer' }) }));
+          listBriefs();
+        } catch (e) { show('Error: ' + e.message); }
+      };
+    });
+    wrap.appendChild(div);
+  });
+}
+
+document.getElementById('brief-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const beats = [0, 1, 2].map((i) => ({
+    text: f.get(`beat-text-${i}`), durationSec: Number(f.get(`beat-dur-${i}`)),
+    visual: f.get(`beat-visual-${i}`), motion: f.get(`beat-motion-${i}`), caption: f.get(`beat-caption-${i}`),
+  }));
+  try {
+    const brief = await api('/api/briefs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      title: f.get('title'), topic: f.get('topic'), platform: f.get('platform'), language: f.get('language'),
+      durationSec: Number(f.get('durationSec')), hook: f.get('hook'), beats, characterId: 'char-asha',
+    }) });
+    show(brief);
+    listBriefs();
+  } catch (err) { show('Error: ' + err.message); }
+});
+document.getElementById('refresh').onclick = listBriefs;
+listBriefs();
+</script>
+</body>
+</html>
